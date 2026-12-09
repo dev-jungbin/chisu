@@ -70,6 +70,11 @@
   .empty-title{font-size:21px;font-weight:700;margin:16px 0 8px}
   .empty-sub{font-size:15px;color:var(--sub);line-height:1.6;margin:0 0 22px}
   .photo-msg{white-space:pre-line;position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:var(--panel);border-radius:14px;padding:18px 22px;font-size:15px;line-height:1.6;text-align:center;max-width:360px;box-shadow:0 4px 20px rgba(0,0,0,.08)}
+  .zoom-ctrl{position:absolute;right:14px;bottom:14px;z-index:4;display:flex;align-items:center;background:var(--panel);border:1px solid var(--border);border-radius:12px;box-shadow:0 2px 10px rgba(0,0,0,.1);overflow:hidden}
+  .zoom-ctrl button{border:0;background:transparent;height:40px;min-width:40px;padding:0 10px;display:grid;place-items:center;font-size:14px;font-weight:700;color:var(--text)}
+  .zoom-ctrl button:hover:not(:disabled){background:#F4F3F0}
+  .zoom-ctrl button:disabled{opacity:.35;cursor:default}
+  .zoom-ctrl #zoomFit{min-width:62px;border-left:1px solid var(--border);border-right:1px solid var(--border)}
   .load-pill{position:absolute;left:50%;top:12px;transform:translateX(-50%);background:rgba(35,34,31,.82);color:#fff;font-size:13px;font-weight:600;padding:7px 14px;border-radius:999px;z-index:4}
   .text-editor{position:absolute;z-index:5;border:2px dashed var(--sel);border-radius:8px;padding:0 10px;outline:none;text-align:center;background:rgba(255,255,255,.78);line-height:1.3;transform-origin:50% 50%}
   .text-editor.on-dark{background:rgba(0,0,0,.45)}
@@ -235,6 +240,11 @@
       </div>
       <div class="photo-msg" id="photoMsg" hidden></div>
       <div class="load-pill" id="loadPill" hidden></div>
+      <div class="zoom-ctrl" id="zoomCtrl" hidden>
+        <button id="zoomOut" title="축소" aria-label="축소"><svg width="16" height="16" viewBox="0 0 16 16"><path d="M3 8h10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+        <button id="zoomFit" title="눌러서 화면에 맞추기 (Ctrl을 누른 채 마우스 휠로도 확대, 축소)" aria-label="화면에 맞추기"><span id="zoomVal">100%</span></button>
+        <button id="zoomIn" title="확대" aria-label="확대"><svg width="16" height="16" viewBox="0 0 16 16"><path d="M3 8h10M8 3v10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+      </div>
     </div>
     <div class="bottom" id="bottom" hidden>
       <div class="nav">
@@ -428,24 +438,90 @@ function drawSelection(it) {
   ctx.restore();
 }
 
-/* ===== 화면 크기 ===== */
+/* ===== 화면 크기, 확대/축소 =====
+   fit: 사진 전체가 화면에 들어오는 상태. zoomF: fit 대비 배율 (1이면 화면 맞춤)
+   확대해도 사진 좌표는 그대로라서 선, 글자, 저장 크기에는 영향 없음 */
+const ZOOM_MIN = 1, ZOOM_MAX = 10, ZOOM_STEP = 1.25;
+let fit = { scale: 1, ox: 0, oy: 0 }, zoomF = 1, lastW = 0, lastH = 0;
+function computeFit() {
+  const p = curPhoto();
+  if (!p || !p.w) return false;
+  const W = wrap.clientWidth, H = wrap.clientHeight, pad = 24;
+  const s = Math.max(0.01, Math.min((W - pad * 2) / p.w, (H - pad * 2) / p.h));
+  fit = { scale: s, ox: (W - p.w * s) / 2, oy: (H - p.h * s) / 2 };
+  return true;
+}
+/* 화면 맞춤으로 되돌림 (사진을 바꿀 때) */
 function computeView() {
+  if (!computeFit()) return;
+  zoomF = 1;
+  view = Object.assign({}, fit);
+  updateZoomUI();
+}
+/* 사진이 화면보다 작으면 가운데, 크면 가장자리가 너무 안쪽으로 들어오지 않게 */
+function clampView() {
   const p = curPhoto();
   if (!p || !p.w) return;
   const W = wrap.clientWidth, H = wrap.clientHeight, pad = 24;
-  const s = Math.max(0.01, Math.min((W - pad * 2) / p.w, (H - pad * 2) / p.h));
-  view = { scale: s, ox: (W - p.w * s) / 2, oy: (H - p.h * s) / 2 };
+  const w = p.w * view.scale, h = p.h * view.scale;
+  view.ox = w <= W - pad * 2 ? (W - w) / 2 : Math.min(pad, Math.max(W - pad - w, view.ox));
+  view.oy = h <= H - pad * 2 ? (H - h) / 2 : Math.min(pad, Math.max(H - pad - h, view.oy));
+}
+function afterView() {
+  render();
+  if (editor) placeEditor();
+  updateZoomUI();
+}
+/* 화면의 (sx, sy) 지점에 있는 사진 위치가 그대로 있도록 배율 바꾸기 */
+function zoomAt(f, sx, sy) {
+  const p = curPhoto();
+  if (!p || !p.img) return;
+  f = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, f));
+  const ix = (sx - view.ox) / view.scale, iy = (sy - view.oy) / view.scale;
+  zoomF = f;
+  const s = fit.scale * f;
+  view = { scale: s, ox: sx - ix * s, oy: sy - iy * s };
+  clampView();
+  afterView();
+}
+const zoomCenter = (f) => zoomAt(f, wrap.clientWidth / 2, wrap.clientHeight / 2);
+function panBy(dx, dy) {
+  if (zoomF <= 1) return;
+  view.ox += dx; view.oy += dy;
+  clampView();
+  afterView();
+}
+function updateZoomUI() {
+  const p = curPhoto(), on = !!(p && p.img);
+  $('zoomCtrl').hidden = !on;
+  if (!on) return;
+  $('zoomVal').textContent = `${Math.round(zoomF * 100)}%`;
+  $('zoomOut').disabled = zoomF <= ZOOM_MIN + 1e-6;
+  $('zoomIn').disabled = zoomF >= ZOOM_MAX - 1e-6;
 }
 function resizeCanvas() {
   dpr = window.devicePixelRatio || 1;
   const W = wrap.clientWidth, H = wrap.clientHeight;
+  /* 화면 크기가 바뀌어도 (휴대폰 키보드가 올라올 때 등) 확대 배율과 가운데 지점을 유지 */
+  const keep = zoomF > 1 && lastW ? { x: (lastW / 2 - view.ox) / view.scale, y: (lastH / 2 - view.oy) / view.scale } : null;
   cv.width = Math.max(1, Math.round(W * dpr));
   cv.height = Math.max(1, Math.round(H * dpr));
   cv.style.width = W + 'px';
   cv.style.height = H + 'px';
-  computeView();
+  lastW = W; lastH = H;
+  if (computeFit()) {
+    if (keep) {
+      const s = fit.scale * zoomF;
+      view = { scale: s, ox: W / 2 - keep.x * s, oy: H / 2 - keep.y * s };
+      clampView();
+    } else {
+      zoomF = 1;
+      view = Object.assign({}, fit);
+    }
+  }
   render();
   if (editor) styleEditor();
+  updateZoomUI();
 }
 new ResizeObserver(resizeCanvas).observe(wrap);
 
@@ -749,13 +825,52 @@ function cancelEditor() {
    글자 쓰기: 빈 곳을 누르면 새 글자, 선이나 글자를 누르면 고름
    새로 만든 선이나 글자는 만든 직후 골라진 상태가 됨
    고른 것: 끌면 옮기고, 선 끝 동그라미를 끌면 길이 조절, 고른 글자를 한 번 더 누르면 고치기 */
+/* 두 손가락 확대/축소: 손가락이 두 개가 되는 순간 그리던 것은 취소하고 확대로 바뀜.
+   두 손가락 동작 뒤에는 손가락을 모두 뗄 때까지 그리기를 막음 */
+const touchPts = new Map();
+let pinch = null, touchLock = false;
+function cancelGesture() {
+  const p = curPhoto();
+  if (drag && drag.moved && drag.before && p) p.items = JSON.parse(drag.before);
+  draft = null; drag = null; pending = null;
+}
+function pinchMid() {
+  const [a, b] = [...touchPts.values()];
+  const r = cv.getBoundingClientRect();
+  return { a, b, mx: (a.x + b.x) / 2 - r.left, my: (a.y + b.y) / 2 - r.top };
+}
+function startPinch() {
+  cancelGesture();
+  const { a, b, mx, my } = pinchMid();
+  pinch = { d0: Math.hypot(a.x - b.x, a.y - b.y) || 1, f0: zoomF, ix: (mx - view.ox) / view.scale, iy: (my - view.oy) / view.scale };
+  render(); updateUI();
+}
+function movePinch() {
+  const { a, b, mx, my } = pinchMid();
+  zoomF = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, pinch.f0 * Math.hypot(a.x - b.x, a.y - b.y) / pinch.d0));
+  const s = fit.scale * zoomF;
+  view = { scale: s, ox: mx - pinch.ix * s, oy: my - pinch.iy * s };
+  clampView();
+  afterView();
+}
+
 cv.addEventListener('mousedown', (e) => e.preventDefault());
 cv.addEventListener('pointerdown', (e) => {
   const p = curPhoto();
   if (!p || p.status !== 'ok' || !p.img) return;
+  if (e.pointerType === 'touch') {
+    touchPts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (touchPts.size >= 2) { e.preventDefault(); if (!pinch) startPinch(); return; }
+    if (touchLock) return;
+  }
   if (e.pointerType === 'mouse' && e.button !== 0) return;
   e.preventDefault();
-  if (editor) { commitEditor(); return; }
+  if (editor) {
+    /* 손가락은 두 손가락 확대의 첫 손가락일 수 있어서, 뗄 때 입력을 마무리 */
+    if (e.pointerType === 'touch') { pending = { kind: 'commit', sx: e.clientX, sy: e.clientY }; return; }
+    commitEditor();
+    return;
+  }
   const pt = toImg(e);
 
   const hs = hitSelected(pt);
@@ -766,7 +881,7 @@ cv.addEventListener('pointerdown', (e) => {
   }
   const hit = hitAny(p, pt);
   if (state.tool === 'line') {
-    pending = { start: pt, sx: e.clientX, sy: e.clientY, hit };
+    pending = { kind: 'line', start: pt, sx: e.clientX, sy: e.clientY, hit };
     cv.setPointerCapture(e.pointerId);
     return;
   }
@@ -777,17 +892,25 @@ cv.addEventListener('pointerdown', (e) => {
     updateUI(); render();
     return;
   }
-  /* 직접 골라 둔 게 있으면 빈 곳 누르기는 선택 풀기만. 방금 만들어서 골라진 거면 바로 새 글자 */
-  if (state.selId && !state.selAuto) { deselect(); updateUI(); render(); return; }
-  deselect();
-  if (inside(p, pt, 0)) openEditor(null, pt);
-  else { updateUI(); render(); }
+  /* 빈 곳: 손을 뗄 때 새 글자 (두 손가락 확대의 시작일 수도 있어서) */
+  pending = { kind: 'textTap', pt, sx: e.clientX, sy: e.clientY };
+  cv.setPointerCapture(e.pointerId);
 });
 
 cv.addEventListener('pointermove', (e) => {
   const p = curPhoto();
   if (!p || p.status !== 'ok') return;
+  if (e.pointerType === 'touch' && touchPts.has(e.pointerId)) {
+    touchPts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pinch) { if (touchPts.size >= 2) movePinch(); return; }
+    if (touchLock) return;
+  }
   const pt = toImg(e);
+  if (pending && pending.kind !== 'line') {
+    /* 빈 곳을 누른 채 크게 움직이면 글자 쓰기는 하지 않음 */
+    if (Math.hypot(e.clientX - pending.sx, e.clientY - pending.sy) > 10 && pending.kind === 'textTap') pending = null;
+    return;
+  }
   if (pending) {
     if (Math.hypot(e.clientX - pending.sx, e.clientY - pending.sy) < 4) return;
     const start = pending.start;
@@ -823,10 +946,26 @@ cv.addEventListener('pointermove', (e) => {
 });
 
 function endPointer(e) {
+  if (e.pointerType === 'touch') {
+    touchPts.delete(e.pointerId);
+    if (pinch) { if (touchPts.size < 2) { pinch = null; touchLock = touchPts.size > 0; } return; }
+    if (touchLock) { if (touchPts.size === 0) touchLock = false; return; }
+  }
   const p = curPhoto();
   if (pending) {
-    if (e.type !== 'pointercancel') { if (pending.hit) select(pending.hit); else deselect(); }
+    const pd = pending;
     pending = null;
+    if (e.type === 'pointercancel') { updateUI(); render(); return; }
+    if (pd.kind === 'commit') { commitEditor(); return; }
+    if (pd.kind === 'textTap') {
+      /* 직접 골라 둔 게 있으면 빈 곳 누르기는 선택 풀기만. 방금 만들어서 골라진 거면 바로 새 글자 */
+      if (state.selId && !state.selAuto) { deselect(); updateUI(); render(); return; }
+      deselect();
+      if (p && inside(p, pd.pt, 0)) openEditor(null, pd.pt);
+      else { updateUI(); render(); }
+      return;
+    }
+    if (pd.hit) select(pd.hit); else deselect();
     updateUI(); render();
     return;
   }
@@ -856,6 +995,37 @@ function endPointer(e) {
 }
 cv.addEventListener('pointerup', endPointer);
 cv.addEventListener('pointercancel', endPointer);
+
+/* PC: Ctrl(맥은 Cmd)+휠, 트랙패드 핀치는 확대/축소. 그냥 휠은 확대된 사진 이동 (Shift+휠은 가로) */
+wrap.addEventListener('wheel', (e) => {
+  const p = curPhoto();
+  if (!p || !p.img) return;
+  e.preventDefault();
+  let dx = e.deltaX, dy = e.deltaY;
+  if (e.deltaMode === 1) { dx *= 16; dy *= 16; }
+  else if (e.deltaMode === 2) { dx *= wrap.clientWidth; dy *= wrap.clientHeight; }
+  const r = cv.getBoundingClientRect();
+  if (e.ctrlKey || e.metaKey) {
+    const d = Math.max(-50, Math.min(50, dy));
+    zoomAt(zoomF * Math.exp(-d * 0.006), e.clientX - r.left, e.clientY - r.top);
+  } else {
+    if (e.shiftKey && !dx) { dx = dy; dy = 0; }
+    panBy(-dx, -dy);
+  }
+}, { passive: false });
+/* 사파리(맥) 트랙패드 핀치. 휴대폰 손가락 확대는 위의 터치 처리가 맡음 */
+let gest = null;
+wrap.addEventListener('gesturestart', (e) => { e.preventDefault(); gest = touchPts.size ? null : { f0: zoomF }; });
+wrap.addEventListener('gesturechange', (e) => {
+  e.preventDefault();
+  if (!gest || touchPts.size) return;
+  const r = cv.getBoundingClientRect();
+  zoomAt(gest.f0 * e.scale, e.clientX - r.left, e.clientY - r.top);
+});
+wrap.addEventListener('gestureend', (e) => { e.preventDefault(); gest = null; });
+$('zoomIn').addEventListener('click', () => zoomCenter(zoomF * ZOOM_STEP));
+$('zoomOut').addEventListener('click', () => zoomCenter(zoomF / ZOOM_STEP));
+$('zoomFit').addEventListener('click', () => zoomCenter(1));
 
 function updateCursor(p, pt) {
   let c = 'default';
@@ -1023,7 +1193,7 @@ async function show(i) {
   if (i < 0 || i >= state.photos.length) return;
   if (editor) commitEditor();
   state.cur = i;
-  state.selId = null; state.lastId = null; draft = null; drag = null; pending = null;
+  state.selId = null; state.lastId = null; draft = null; drag = null; pending = null; pinch = null;
   state.photos.forEach((_, k) => updateThumb(k));
   const el = $('thumbs').children[i];
   if (el) el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -1177,6 +1347,7 @@ function updateUI() {
     msg.hidden = true;
   }
   if (!p || !p.img) cv.style.cursor = 'default';
+  updateZoomUI();
 }
 
 /* ===== 내보내기 (항상 원본 픽셀 크기 그대로) ===== */
@@ -1403,7 +1574,7 @@ window.addEventListener('beforeunload', (e) => {
 });
 
 /* 자동 테스트용 읽기 창구 (tests/run_tests.py에서 사용) */
-window.__app = { state, curPhoto, selItem, view: () => view };
+window.__app = { state, curPhoto, selItem, view: () => view, zoom: () => zoomF, fit: () => fit };
 
 updateUI();
 resizeCanvas();
